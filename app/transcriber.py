@@ -117,11 +117,12 @@ def transcribe_audio(audio_path: str, work_dir: str, model_size: str = "base") -
 
 
 def format_transcript_for_llm(segments: List[SegmentTimestamp]) -> str:
-    """Format segments and word timestamps into a compact, readable timeline for Gemini."""
+    """Format segments and word timestamps compactly (single pass, 0.1s precision) to minimize LLM tokens."""
     lines = []
     for seg in segments:
-        word_str = " ".join(f"{w.word}[{w.start:.2f}-{w.end:.2f}]" for w in seg.words)
-        lines.append(f"[{seg.start:.2f}s -> {seg.end:.2f}s] {seg.text}")
-        if word_str:
-            lines.append(f"  words: {word_str}")
+        if seg.words:
+            word_str = " ".join(f"{w.word}@{w.start:.1f}" for w in seg.words)
+            lines.append(f"[{seg.start:.1f}-{seg.end:.1f}] {word_str}")
+        else:
+            lines.append(f"[{seg.start:.1f}-{seg.end:.1f}] {seg.text}")
     return "\n".join(lines)

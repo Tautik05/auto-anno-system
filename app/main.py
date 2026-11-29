@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.pipeline import run_pipeline
+from app.transcriber import _get_whisper_model
 
 load_dotenv()
 
@@ -27,6 +28,11 @@ app = FastAPI(title="Automated Annotation System")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+@app.on_event("startup")
+def _warm_models() -> None:
+    threading.Thread(target=lambda: _get_whisper_model("base"), daemon=True).start()
 
 
 @app.get("/", response_class=HTMLResponse)

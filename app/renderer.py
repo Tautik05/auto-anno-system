@@ -292,7 +292,9 @@ def render_annotated_video(
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
+        "-tune",
+        "stillimage",
         "-crf",
         "20",
         "-pix_fmt",
@@ -305,57 +307,79 @@ def render_annotated_video(
         str(output_mp4),
     ]
 
+    for item in prepared:
+        item["_settled"] = False
+
+    def _apply_item(canvas: np.ndarray, item: Dict[str, Any], prog: float) -> None:
+        atype = item["type"]
+        if atype == "highlight":
+            x1, y1, x2, y2 = item["_rect"]
+            cur_x2 = int(round(x1 + (x2 - x1) * prog))
+            if cur_x2 > x1 and y2 > y1:
+                overlay = canvas.copy()
+                cv2.rectangle(overlay, (x1, y1), (cur_x2, y2), item["_bgr"], -1)
+                cv2.addWeighted(overlay, 0.32, canvas, 0.68, 0, canvas)
+        elif atype == "write":
+            _draw_write_strokes(
+                canvas,
+                item["_strokes"],
+                item["_cum_lens"],
+                item["_total_len"],
+                prog,
+                item["_bgr"],
+                item["_thickness"],
+            )
+        else:
+            _draw_partial_polyline(
+                canvas,
+                item["_pts"],
+                prog,
+                item["_bgr"],
+                item["_thickness"],
+                with_arrow_head=(atype == "arrow"),
+            )
+
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
+
+    settled_canvas = bg_bgr.copy()
+    last_frame_bytes: bytes | None = None
 
     try:
         for f_idx in range(total_frames):
             t = f_idx / float(fps)
-            frame = bg_bgr.copy()
+            canvas_dirty = False
 
-            # 1. Translucent highlights first
-            hl_overlay = None
+            # 1. Bake any newly completed annotations onto settled_canvas once
             for item in prepared:
-                if item["type"] != "highlight" or t < item["start_time"]:
-                    continue
+                if not item["_settled"] and t >= item["end_time"]:
+                    _apply_item(settled_canvas, item, 1.0)
+                    item["_settled"] = True
+                    canvas_dirty = True
+
+            # 2. Gather only currently animating items
+            active_items = [
+                item for item in prepared
+                if not item["_settled"] and item["start_time"] <= t < item["end_time"]
+            ]
+
+            # 3. Fast path: during pauses with no active strokes, reuse exact previous frame bytes
+            if not active_items and not canvas_dirty and last_frame_bytes is not None:
+                proc.stdin.write(last_frame_bytes)
+                continue
+
+            if not active_items:
+                last_frame_bytes = settled_canvas.tobytes()
+                proc.stdin.write(last_frame_bytes)
+                continue
+
+            frame = settled_canvas.copy()
+            for item in active_items:
                 prog = min(1.0, (t - item["start_time"]) / max(0.05, item["end_time"] - item["start_time"]))
-                x1, y1, x2, y2 = item["_rect"]
-                cur_x2 = int(round(x1 + (x2 - x1) * prog))
-                if cur_x2 > x1 and y2 > y1:
-                    if hl_overlay is None:
-                        hl_overlay = frame.copy()
-                    cv2.rectangle(hl_overlay, (x1, y1), (cur_x2, y2), item["_bgr"], -1)
-            if hl_overlay is not None:
-                cv2.addWeighted(hl_overlay, 0.32, frame, 0.68, 0, frame)
+                _apply_item(frame, item, prog)
 
-            # 2. Pen strokes & handwritten math steps
-            for item in prepared:
-                atype = item["type"]
-                if atype == "highlight" or t < item["start_time"]:
-                    continue
-                prog = min(1.0, (t - item["start_time"]) / max(0.05, item["end_time"] - item["start_time"]))
-
-                if atype == "write":
-                    _draw_write_strokes(
-                        frame,
-                        item["_strokes"],
-                        item["_cum_lens"],
-                        item["_total_len"],
-                        prog,
-                        item["_bgr"],
-                        item["_thickness"],
-                    )
-                else:
-                    _draw_partial_polyline(
-                        frame,
-                        item["_pts"],
-                        prog,
-                        item["_bgr"],
-                        item["_thickness"],
-                        with_arrow_head=(atype == "arrow"),
-                    )
-
-            proc.stdin.write(frame.tobytes())
+            last_frame_bytes = frame.tobytes()
+            proc.stdin.write(last_frame_bytes)
     finally:
         proc.stdin.close()
 
