@@ -375,7 +375,10 @@ def render_annotated_video(
 
             frame = settled_canvas.copy()
             for item in active_items:
-                prog = min(1.0, (t - item["start_time"]) / max(0.05, item["end_time"] - item["start_time"]))
+                raw_p = min(1.0, max(0.0, (t - item["start_time"]) / max(0.05, item["end_time"] - item["start_time"])))
+                # Blend smoothstep with linear for natural human stylus acceleration/deceleration
+                smooth_p = raw_p * raw_p * (3.0 - 2.0 * raw_p)
+                prog = 0.45 * smooth_p + 0.55 * raw_p
                 _apply_item(frame, item, prog)
 
             last_frame_bytes = frame.tobytes()

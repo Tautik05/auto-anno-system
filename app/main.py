@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.pipeline import run_pipeline
+from app.slide_analyzer import get_configured_model
 from app.transcriber import _get_whisper_model
 
 load_dotenv()
@@ -24,10 +27,14 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
+ALLOWED_SLIDE_EXTS = {".pptx", ".ppt", ".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_AUDIO_EXTS = {".mp3", ".mpeg", ".mpg", ".wav", ".m4a", ".ogg", ".aac"}
+
 app = FastAPI(title="Automated Annotation System")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 JOBS: Dict[str, Dict[str, Any]] = {}
+EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
 
 @app.on_event("startup")
@@ -46,14 +53,20 @@ async def generate(
     slide: UploadFile = File(...),
     audio: UploadFile = File(...),
     whisper_model: str = Form("base"),
-    gemini_model: str = Form("gemini-3.8-flash"),
+    gemini_model: Optional[str] = Form(None),
 ) -> Dict[str, str]:
+    slide_ext = (Path(slide.filename or "").suffix or "").lower()
+    audio_ext = (Path(audio.filename or "").suffix or "").lower()
+
+    if slide_ext not in ALLOWED_SLIDE_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported slide format: {slide_ext}")
+    if audio_ext not in ALLOWED_AUDIO_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported audio format: {audio_ext}")
+
     job_id = uuid.uuid4().hex[:10]
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    slide_ext = Path(slide.filename or "slide.png").suffix or ".png"
-    audio_ext = Path(audio.filename or "audio.mpeg").suffix or ".mpeg"
     slide_path = job_dir / f"input_slide{slide_ext}"
     audio_path = job_dir / f"input_audio{audio_ext}"
 
@@ -61,6 +74,8 @@ async def generate(
         shutil.copyfileobj(slide.file, f)
     with open(audio_path, "wb") as f:
         shutil.copyfileobj(audio.file, f)
+
+    selected_model = get_configured_model(gemini_model)
 
     JOBS[job_id] = {
         "job_id": job_id,
@@ -83,7 +98,7 @@ async def generate(
                 audio_path=str(audio_path),
                 output_dir=str(job_dir / "out"),
                 whisper_model=whisper_model,
-                gemini_model=gemini_model,
+                gemini_model=selected_model,
                 on_progress=on_progress,
             )
             JOBS[job_id]["status"] = "completed"
@@ -95,15 +110,19 @@ async def generate(
                 "annotation_count": result["annotation_count"],
                 "transcript": result["transcript"],
                 "plan": result["plan"],
+                "timings": result["timings"],
+                "token_usage": result["token_usage"],
                 "video_url": f"/api/jobs/{job_id}/video",
                 "background_url": f"/api/jobs/{job_id}/background",
+                "transcript_url": f"/api/jobs/{job_id}/transcript",
+                "plan_url": f"/api/jobs/{job_id}/plan",
             }
         except Exception as exc:
             JOBS[job_id]["status"] = "failed"
             JOBS[job_id]["error"] = str(exc)
             JOBS[job_id]["message"] = f"Failed: {exc}"
 
-    threading.Thread(target=_worker, daemon=True).start()
+    EXECUTOR.submit(_worker)
     return {"job_id": job_id}
 
 
@@ -129,3 +148,23 @@ async def get_background(job_id: str) -> FileResponse:
     if not bg_path.exists():
         raise HTTPException(status_code=404, detail="Background not ready")
     return FileResponse(str(bg_path), media_type="image/png")
+
+
+@app.get("/api/jobs/{job_id}/transcript")
+async def get_transcript(job_id: str) -> JSONResponse:
+    seg_path = JOBS_DIR / job_id / "out" / "segments.json"
+    txt_path = JOBS_DIR / job_id / "out" / "transcript.txt"
+    if not txt_path.exists():
+        raise HTTPException(status_code=404, detail="Transcript not ready")
+    data: Dict[str, Any] = {"transcript": txt_path.read_text(encoding="utf-8")}
+    if seg_path.exists():
+        data["segments"] = json.loads(seg_path.read_text(encoding="utf-8")).get("segments", [])
+    return JSONResponse(data)
+
+
+@app.get("/api/jobs/{job_id}/plan")
+async def get_plan(job_id: str) -> JSONResponse:
+    plan_path = JOBS_DIR / job_id / "out" / "plan.json"
+    if not plan_path.exists():
+        raise HTTPException(status_code=404, detail="Plan not ready")
+    return JSONResponse(json.loads(plan_path.read_text(encoding="utf-8")))
